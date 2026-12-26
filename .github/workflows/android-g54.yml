@@ -1,0 +1,131 @@
+name: Horizon G54 Edition — Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'Cargo profile (release = LTO maximo; android = mais rapido)'
+        required: false
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - android
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: horizon-g54-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-g54-apk:
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_NDK_VERSION: 27.2.12479018
+      HORIZON_ANDROID_PROFILE: ${{ github.event.inputs.profile || 'release' }}
+      HORIZON_ANDROID_JOBS: '4'
+    steps:
+      - name: Checkout Horizon G54 Edition
+        uses: actions/checkout@v4
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes python3 xz-utils zip apksigner
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Rust (stable + aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: horizon-g54-${{ runner.os }}-${{ env.HORIZON_ANDROID_PROFILE }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            horizon-g54-${{ runner.os }}-${{ env.HORIZON_ANDROID_PROFILE }}-
+            horizon-g54-${{ runner.os }}-
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK 35 & NDK
+        run: |
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;${ANDROID_NDK_VERSION}"
+          yes | sdkmanager --licenses >/dev/null || true
+
+      - name: Configure APK signing (release secret or local dev keystore)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.HORIZON_ANDROID_KEYSTORE_BASE64 }}
+          HORIZON_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.HORIZON_ANDROID_KEYSTORE_PASSWORD }}
+          HORIZON_ANDROID_KEY_ALIAS: ${{ secrets.HORIZON_ANDROID_KEY_ALIAS }}
+        run: |
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ] && [ -n "${HORIZON_ANDROID_KEYSTORE_PASSWORD}" ] && [ -n "${HORIZON_ANDROID_KEY_ALIAS}" ]; then
+            echo "Using release keystore from repository secrets."
+            keystore="$RUNNER_TEMP/horizon-g54-release.keystore"
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "$keystore"
+            {
+              echo "HORIZON_ANDROID_KEYSTORE=$keystore"
+              echo "HORIZON_ANDROID_KEYSTORE_PASSWORD=${HORIZON_ANDROID_KEYSTORE_PASSWORD}"
+              echo "HORIZON_ANDROID_KEY_ALIAS=${HORIZON_ANDROID_KEY_ALIAS}"
+            } >> "$GITHUB_ENV"
+          else
+            echo "No release keystore secrets configured: generating dev keystore for signing."
+            keystore="$RUNNER_TEMP/horizon-g54-dev.keystore"
+            keytool -genkeypair -v \
+              -keystore "$keystore" \
+              -storepass horizon-g54-dev \
+              -keypass horizon-g54-dev \
+              -alias horizon-g54 \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Horizon G54 Edition, O=LocalDev, C=BR"
+            {
+              echo "HORIZON_ANDROID_KEYSTORE=$keystore"
+              echo "HORIZON_ANDROID_KEYSTORE_PASSWORD=horizon-g54-dev"
+              echo "HORIZON_ANDROID_KEY_ALIAS=horizon-g54"
+            } >> "$GITHUB_ENV"
+          fi
+
+      - name: Fetch Gradle wrapper JAR
+        run: |
+          jar=android/gradle/wrapper/gradle-wrapper.jar
+          if [ ! -f "$jar" ]; then
+            curl -fsSL -o "$jar" https://raw.githubusercontent.com/gradle/gradle/v8.14.5/gradle/wrapper/gradle-wrapper.jar
+          fi
+          echo "7d3a4ac4de1c32b59bc6a4eb8ecb8e612ccd0cf1ae1e99f66902da64df296172  $jar" | sha256sum -c -
+
+      - name: Build Horizon G54 Edition APK
+        run: |
+          chmod +x android/build.sh android/gradlew android/tools/ndk-clang android/tools/aapt2
+          HORIZON_ANDROID_BUILD="g54-$(date -u +%Y%m%d%H%M)" android/build.sh
+          apk=$(ls -1 android/build/horizon-*-android-arm64.apk | head -n 1)
+          cp "$apk" android/build/horizon-g54-edition-arm64.apk
+          apksigner verify --verbose android/build/horizon-g54-edition-arm64.apk
+          ls -lh android/build/horizon-g54-edition-arm64.apk
+
+      - name: Upload Horizon G54 Edition APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-g54-edition-apk
+          path: android/build/horizon-g54-edition-arm64.apk
+          if-no-files-found: error
+          retention-days: 30

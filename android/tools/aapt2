@@ -1,0 +1,18 @@
+#!/bin/sh
+# Host shim for aarch64 hosts (Termux or ARM64 Linux):
+# 1. Prefer a native ARM64 aapt2 (e.g. Termux `pkg install aapt2`).
+# 2. Otherwise run the latest Android SDK build-tools aapt2 through qemu-x86_64.
+set -e
+if [ -n "${HORIZON_NATIVE_AAPT2:-}" ] && [ -x "$HORIZON_NATIVE_AAPT2" ]; then
+    exec "$HORIZON_NATIVE_AAPT2" "$@"
+fi
+if [ -x /data/data/com.termux/files/usr/bin/aapt2 ]; then
+    exec /data/data/com.termux/files/usr/bin/aapt2 "$@"
+fi
+: "${ANDROID_HOME:=${ANDROID_SDK_ROOT:-$HOME/android-sdk}}"
+AAPT2=$(printf "%s\n" "$ANDROID_HOME"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -n 1)
+if [ -z "$AAPT2" ] || [ ! -x "$AAPT2" ]; then
+    echo "ERROR: aapt2 not found in Termux or $ANDROID_HOME/build-tools" >&2
+    exit 1
+fi
+exec qemu-x86_64 "$AAPT2" "$@"
